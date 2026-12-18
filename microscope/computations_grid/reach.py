@@ -7,6 +7,7 @@ from tqdm import tqdm
 from microscope._grid_validation import validate_cyclic_axes, validate_integer_list, validate_spacings
 from microscope.computations_grid._curvature_geometry import tangent_geometry
 from microscope.computations_grid.basic import crop_dim_borders, partial_derivatives_across_all_dims_batched
+from microscope.computations_grid.polynomial import PolynomialFit
 from microscope.cyclic_dimensions import get_difference_intervals
 
 
@@ -175,7 +176,8 @@ def reach_per_point(
     return_witnesses: bool = False,
     device: str | torch.device | None = None,
     candidate_batch_size: int = 1024,
-    min_pair_distance: float | None = None
+    min_pair_distance: float | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Estimate local reach from sampled pairs and finite-difference tangents.
 
@@ -197,10 +199,13 @@ def reach_per_point(
         candidate_batch_size: Maximum candidates per pair-search chunk. Only query/candidate chunks move to the selected
             device.
         min_pair_distance: Separation cutoff; None diagnoses unresolved near pairs.
+        polynomial_fit: Optional polynomial tangents; None preserves finite differences. Polynomial mode removes
+            three samples per nonperiodic axis, requires patch sizes greater than six and changes the sampled
+            query/candidate domain accordingly. Subsampling still follows tangent estimation on the full grid.
 
     Returns:
         A NumPy array of local estimates of shape (s1_out, ..., sk_out), where s_i_out = s_i for periodic axes and s_i -
-        2 otherwise. Subsampled estimates are repeated and truncated back to this shape.
+        2 otherwise (s_i - 6 with polynomial_fit). Subsampled estimates are repeated and truncated back to this shape.
 
         If return_witnesses is true, return (estimates, witnesses). The integer witnesses array has shape (N,), with N =
         prod(ceil(s_i_out / stride)) and stride = subsample_points or 1. Each entry is a flat index into the cropped,
@@ -249,9 +254,15 @@ def reach_per_point(
     if any(stride < 0 for stride in features_on_grid.strides):
         features_on_grid = np.ascontiguousarray(features_on_grid)
     dim_idxs = set(range(n_dims))
+    border = 3 if polynomial_fit is not None else 1
+    if polynomial_fit is not None and any(n <= 6 for axis, n in enumerate(dims_shape)
+                                          if axis not in cyclic_dimensions):
+        raise ValueError("Polynomial reach requires at least seven samples per nonperiodic axis.")
 
     features_on_grid_pt = torch.from_numpy(features_on_grid)
-    features_on_grid_cropped = crop_dim_borders(features_on_grid_pt, dim_idxs.difference(cyclic_dimensions))
+    features_on_grid_cropped = crop_dim_borders(
+        features_on_grid_pt, dim_idxs.difference(cyclic_dimensions), crop=border
+    )
     cropped_grid_shape = features_on_grid_cropped.shape[:-1]
 
     if subsample_points is not None:
@@ -274,7 +285,8 @@ def reach_per_point(
         cyclic_dimensions=cyclic_dimensions,
         difference_intervals=difference_intervals,
         patch_sizes=patch_sizes,
-        device=device
+        device=device,
+        polynomial_fit=polynomial_fit
     ))
 
     if subsample_points is not None:
@@ -290,7 +302,7 @@ def reach_per_point(
         T_x = tangent_vectors_flat[s:e].to(device)
         grid_indices = np.column_stack(np.unravel_index(np.arange(s, e), sampled_shape))
         grid_indices *= subsample_points or 1
-        grid_indices += [0 if a in cyclic_dimensions else 1 for a in range(n_dims)]
+        grid_indices += [0 if a in cyclic_dimensions else border for a in range(n_dims)]
         with torch.no_grad():
             _, frame, _ = tangent_geometry(T_x, grid_indices=torch.from_numpy(grid_indices))
             best = torch.full(

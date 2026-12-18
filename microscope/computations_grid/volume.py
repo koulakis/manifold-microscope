@@ -2,23 +2,28 @@ import numpy as np
 import torch
 
 from microscope.computations_grid.basic import riemannian_metric
+from microscope.computations_grid.polynomial import PolynomialFit, apply_polynomial_patches
 from microscope.patches import extract_patches, stack_patches
 
 
 def volume_element_batch(
     features_on_grid: torch.Tensor,
-    difference_intervals: list[float]
+    difference_intervals: list[float],
+    polynomial_fit: PolynomialFit | None = None
 ) -> torch.Tensor:
     """Estimate sqrt(det(g)) from central finite differences.
 
     Args:
         features_on_grid: Tensor of shape (s1, ..., sk, features).
         difference_intervals: One coordinate spacing per grid axis.
+        polynomial_fit: Optional polynomial tangents; None keeps central differences. Polynomial mode crops three
+            points per grid axis instead of one.
 
     Returns:
         A tensor of shape (s1 - 2, ..., sk - 2) on the input device. All grid axes are cropped; pad periodic axes first.
+        With polynomial_fit, each si becomes si - 6 instead.
     """
-    metric = riemannian_metric(features_on_grid, difference_intervals)
+    metric = riemannian_metric(features_on_grid, difference_intervals, polynomial_fit)
 
     return torch.sqrt(torch.linalg.det(metric))
 
@@ -28,7 +33,8 @@ def volume_element(
     difference_intervals: list[float],
     cyclic_dimensions: list[int],
     patch_sizes: list[int],
-    device: str | torch.device | None = None
+    device: str | torch.device | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> np.ndarray:
     """Estimate the volume element of a NumPy grid in patches.
 
@@ -38,11 +44,22 @@ def volume_element(
         cyclic_dimensions: Zero-based periodic grid-axis indices.
         patch_sizes: One patch size per grid axis, each greater than two.
         device: Torch device; None selects CUDA when available, otherwise CPU.
+        polynomial_fit: Optional polynomial tangents. None preserves the original calculation; when enabled,
+            nonperiodic axes lose six samples and patch sizes must exceed six.
 
     Returns:
         A NumPy array of shape (s1_out, ..., sk_out), where s_i_out = s_i for periodic axes and s_i - 2 otherwise: one
-        volume element per point.
+        volume element per point. With polynomial_fit, nonperiodic lengths are s_i - 6 instead.
     """
+    if polynomial_fit is not None:
+        return apply_polynomial_patches(
+            features_on_grid,
+            difference_intervals,
+            patch_sizes,
+            cyclic_dimensions,
+            device,
+            lambda tensor: volume_element_batch(tensor, difference_intervals, polynomial_fit)
+        )
     if device is None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
 

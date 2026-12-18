@@ -9,7 +9,24 @@ from microscope.computations_grid.basic import (
     partial_derivatives_across_all_dims,
 )
 from microscope.computations_grid.curvature import validate_curvature_grid
+from microscope.computations_grid.polynomial import PolynomialFit, apply_polynomial_patches, iter_polynomial_jets
 from microscope.patches import iter_patches_with_halo
+
+
+def _normal_geometry_from_derivatives(
+    tangent: torch.Tensor,
+    second_derivatives: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project aligned embedding derivatives using the existing reduced-QR frame.
+
+    Args:
+        tangent: Jacobians, shape (... f d).
+        second_derivatives: Hessians on the same grid, shape (... f d d).
+    """
+    metric, frame, inverse_factor = tangent_geometry(tangent)
+    tangent_components = torch.einsum("...ar,...aij->...rij", frame, second_derivatives)
+    form = second_derivatives - torch.einsum("...ar,...rij->...aij", frame, tangent_components)
+    return form, metric, inverse_factor, frame
 
 
 def _normal_geometry(
@@ -41,13 +58,7 @@ def _normal_geometry(
     )
     tangent = crop_dim_borders(tangent, grid_axes)
 
-    metric, frame, inverse_factor = tangent_geometry(tangent)
-    tangent_components = torch.einsum(
-        "...ar,...aij->...rij", frame, second_derivatives
-    )
-    form = second_derivatives - torch.einsum(
-        "...ar,...rij->...aij", frame, tangent_components
-    )
+    form, metric, inverse_factor, frame = _normal_geometry_from_derivatives(tangent, second_derivatives)
     if return_frame:
         return form, metric, inverse_factor, frame
     return form, metric, inverse_factor
@@ -75,10 +86,39 @@ def second_fundamental_form(
     return form
 
 
+def _scalar_curvature_from_form(
+    form: torch.Tensor,
+    metric: torch.Tensor,
+    inverse_factor: torch.Tensor,
+    normalize: bool
+) -> torch.Tensor:
+    """Contract sectional Gauss terms without subtracting diagonal self-contributions.
+
+    Args:
+        form: Normal-valued second fundamental form, shape (... f d d).
+        metric: Aligned metric, shape (... d d).
+        inverse_factor: Aligned inverse QR factor, shape (... d d).
+        normalize: Divide scalar curvature by d * (d - 1).
+    """
+    intrinsic_dim = metric.shape[-1]
+    orthonormal_form = torch.einsum("...pi,...apq,...qj->...aij", inverse_factor, form, inverse_factor)
+    scalar = torch.zeros_like(metric[..., 0, 0])
+    for i in range(intrinsic_dim):
+        for j in range(i + 1, intrinsic_dim):
+            scalar = scalar + 2*(
+                (orthonormal_form[..., i, i]*orthonormal_form[..., j, j]).sum(-1)
+                - (orthonormal_form[..., i, j]*orthonormal_form[..., j, i]).sum(-1)
+            )
+    if normalize:
+        scalar = scalar / (intrinsic_dim * (intrinsic_dim - 1))
+    return scalar
+
+
 def scalar_curvature_batch(
     tensor: torch.Tensor,
     difference_intervals: list[float],
-    normalize: bool = False
+    normalize: bool = False,
+    polynomial_fit: PolynomialFit | None = None
 ) -> torch.Tensor:
     """Estimate extrinsic scalar curvature via the Euclidean Gauss identity.
 
@@ -98,6 +138,8 @@ def scalar_curvature_batch(
         tensor: Embedding tensor, shape (s1 ... sd f).
         difference_intervals: Coordinate spacing along each of the d grid axes.
         normalize: Divide scalar curvature by d * (d - 1).
+        polynomial_fit: Optional fitted embedding Jacobians/Hessians; None preserves finite differences. Polynomial
+            fits and QR/Gauss contractions are streamed in query batches on the input device.
 
     Returns:
         Scalar-curvature tensor of shape (s1 - 6, ..., sd - 6), with the input dtype and device.
@@ -107,25 +149,15 @@ def scalar_curvature_batch(
     if normalize and intrinsic_dim < 2:
         raise ValueError("Normalized scalar curvature requires intrinsic dimension at least 2.")
 
+    if polynomial_fit is not None:
+        batches = []
+        for _, tangent, second_derivatives in iter_polynomial_jets(tensor, difference_intervals, polynomial_fit):
+            assert second_derivatives is not None
+            form, metric, inverse_factor, _ = _normal_geometry_from_derivatives(tangent, second_derivatives)
+            batches.append(_scalar_curvature_from_form(form, metric, inverse_factor, normalize))
+        return torch.cat(batches).reshape(*(n - 6 for n in tensor.shape[:-1]))
     form, metric, inverse_factor = _normal_geometry(tensor, difference_intervals)
-    orthonormal_form = torch.einsum(
-        "...pi,...apq,...qj->...aij",
-        inverse_factor,
-        form,
-        inverse_factor
-    )
-    # R = 2 sum_{i<j} (<B_ii,B_jj> - <B_ij,B_ji>) in an orthonormal frame.
-    # Cancelling the diagonal self-contributions algebraically avoids the
-    # catastrophic subtraction of ||trace B||² and ||B||².
-    scalar = torch.zeros_like(metric[..., 0, 0])
-    for i in range(intrinsic_dim):
-        for j in range(i + 1, intrinsic_dim):
-            scalar = scalar + 2*(
-                (orthonormal_form[..., i, i]*orthonormal_form[..., j, j]).sum(-1)
-                - (orthonormal_form[..., i, j]*orthonormal_form[..., j, i]).sum(-1)
-            )
-    if normalize:
-        scalar = scalar / (intrinsic_dim * (intrinsic_dim - 1))
+    scalar = _scalar_curvature_from_form(form, metric, inverse_factor, normalize)
 
     # B needs two finite differences; the public curvature API keeps the
     # intrinsic method's three-point border and patch halo.
@@ -138,7 +170,8 @@ def scalar_curvature(
     cyclic_dimensions: list[int],
     patch_sizes: list[int],
     normalize: bool = False,
-    device: str | torch.device | None = None
+    device: str | torch.device | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> np.ndarray:
     """Estimate extrinsic scalar curvature with the intrinsic NumPy grid API.
 
@@ -152,11 +185,22 @@ def scalar_curvature(
         patch_sizes: Patch size along each of the d grid axes.
         normalize: Divide scalar curvature by d * (d - 1).
         device: Torch device; None selects CUDA when available, otherwise CPU.
+        polynomial_fit: Optional fitted embedding derivatives; None keeps finite differences. Output margins are
+            unchanged; fits use genuine radius-three halos and are independent of tile size.
 
     Returns:
         Curvature array of shape (t1, ..., td), where ti = si on cyclic axes and si - 6 otherwise; dtype matches the
         input.
     """
+    if polynomial_fit is not None:
+        return apply_polynomial_patches(
+            features_on_grid,
+            difference_intervals,
+            patch_sizes,
+            cyclic_dimensions,
+            device,
+            lambda tensor: scalar_curvature_batch(tensor, difference_intervals, normalize, polynomial_fit)
+        )
     validate_curvature_grid(
         features_on_grid,
         difference_intervals,

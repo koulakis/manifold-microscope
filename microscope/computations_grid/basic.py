@@ -2,6 +2,12 @@ import numpy as np
 import torch
 
 from microscope._grid_validation import validate_spacings
+from microscope.computations_grid.polynomial import (
+    PolynomialFit,
+    apply_polynomial_patches,
+    iter_polynomial_jets,
+    polynomial_jacobian,
+)
 from microscope.patches import extract_patches
 
 
@@ -119,18 +125,26 @@ def partial_derivatives_across_all_dims(
 
 def riemannian_metric(
     features_on_grid: torch.Tensor,
-    difference_intervals: list[float]
+    difference_intervals: list[float],
+    polynomial_fit: PolynomialFit | None = None
 ) -> torch.Tensor:
     """Estimate the induced metric J.T @ J using central finite differences.
 
     Args:
         features_on_grid: Tensor of shape (s1, ..., sk, features).
         difference_intervals: One coordinate spacing per grid axis.
+        polynomial_fit: Optional fitted tangents; None keeps central differences. Polynomial mode crops three samples
+            per grid axis instead of one.
 
     Returns:
         A tensor of shape (s1 - 2, ..., sk - 2, k, k) on the input device. All grid axes are cropped; pad periodic axes
-        first.
+        first. With polynomial_fit, each si becomes si - 6 instead.
     """
+    if polynomial_fit is not None:
+        metrics = [j.transpose(-1, -2) @ j for _, j, _ in
+                   iter_polynomial_jets(features_on_grid, difference_intervals, polynomial_fit, False)]
+        dimensions = features_on_grid.ndim - 1
+        return torch.cat(metrics).reshape(*(n - 6 for n in features_on_grid.shape[:-1]), dimensions, dimensions)
     partial_derivatives = partial_derivatives_across_all_dims(
         features_on_grid,
         manifold_dim=len(features_on_grid.shape) - 1,
@@ -145,7 +159,8 @@ def partial_derivatives_across_all_dims_batched(
     difference_intervals: list[float],
     patch_sizes: list[int],
     cyclic_dimensions: list[int],
-    device: str | torch.device | None = None
+    device: str | torch.device | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> np.ndarray:
     """Compute a NumPy grid's Jacobian in patches.
 
@@ -155,11 +170,24 @@ def partial_derivatives_across_all_dims_batched(
         patch_sizes: One patch size per grid axis, each greater than two.
         cyclic_dimensions: Zero-based periodic grid-axis indices.
         device: Torch device; None selects CUDA when available, otherwise CPU.
+        polynomial_fit: Optional fitted tangents; None preserves finite differences. Polynomial mode uses a
+            three-point margin and patch sizes greater than six; periodic lengths are preserved.
 
     Returns:
         A NumPy array of shape (s1_out, ..., sk_out, features, k), where s_i_out = s_i for periodic axes and s_i - 2
-        otherwise. The last axis indexes parameter derivatives. Results are detached from autograd.
+        otherwise (s_i - 6 with polynomial_fit). The last axis indexes parameter derivatives. Results are detached
+        from autograd.
     """
+    if polynomial_fit is not None:
+        return apply_polynomial_patches(
+            features_on_grid,
+            difference_intervals,
+            patch_sizes,
+            cyclic_dimensions,
+            device,
+            lambda tensor: polynomial_jacobian(tensor, difference_intervals, polynomial_fit),
+            (features_on_grid.shape[-1], features_on_grid.ndim - 1)
+        )
     if device is None:
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
 

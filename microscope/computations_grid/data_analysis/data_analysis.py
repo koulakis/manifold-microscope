@@ -10,6 +10,7 @@ from matplotlib import pyplot as plt
 from sklearn.decomposition import PCA
 
 from microscope.computations_grid.curvature import compute_total_curvature, scalar_curvature
+from microscope.computations_grid.polynomial import PolynomialFit
 from microscope.computations_grid.reach import reach_per_point
 from microscope.computations_grid.volume import compute_total_volume, volume_element
 from microscope.cyclic_dimensions import get_difference_intervals
@@ -380,7 +381,8 @@ def compute_measures_multiclass(
     normalize_curvatures: bool = False,
     reach_subsample: int | None = None,
     reach_batch_size: int = 2,
-    device: str | torch.device | None = None
+    device: str | torch.device | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> AnalysisResults:
     """Compute per-class grid measures and aggregates.
 
@@ -396,6 +398,8 @@ def compute_measures_multiclass(
         reach_subsample: Optional reach query/candidate stride along every axis; derivatives still use the full grid.
         reach_batch_size: Number of query points per reach batch.
         device: Torch device; None selects CUDA when available, otherwise CPU.
+        polynomial_fit: Optional embedding fit shared by volume, QR/Gauss curvature and reach tangents. None keeps
+            the original computations. With a fit, all measures use three-point nonperiodic margins.
 
     Returns:
         An AnalysisResults dataclass with measures, measure_aggregates, range_sizes and trim_slices_data. Per-class
@@ -403,7 +407,8 @@ def compute_measures_multiclass(
         in normalized_volume_elements, normalized_curvatures, normalized_reaches and the class-pair normalized_distances
         have shape (c1, ..., cd), with c_i = s_i for periodic axes and s_i - 6 otherwise. Applying trim_slices_data to
         data yields shape (n_classes, c1, ..., cd, features). Fields retain their normalized_ names even when volume
-        normalization is disabled. No plots are generated.
+        normalization is disabled. With polynomial_fit, raw volume_elements also use the common curvature grid.
+        No plots are generated.
 
     Raises:
         ValueError: For invalid class metadata; see _validate_class_names.
@@ -422,7 +427,8 @@ def compute_measures_multiclass(
             difference_intervals=difference_intervals,
             cyclic_dimensions=cyclic_dimensions,
             patch_sizes=patch_sizes,
-            device=device
+            device=device,
+            polynomial_fit=polynomial_fit
         )
 
     total_volumes = {
@@ -451,7 +457,8 @@ def compute_measures_multiclass(
             cyclic_dimensions=cyclic_dimensions,
             patch_sizes=patch_sizes,
             normalize=normalize_curvatures,
-            device=device
+            device=device,
+            polynomial_fit=polynomial_fit
         )
 
         normalized_volume_elements[name] = volume_element(
@@ -459,7 +466,8 @@ def compute_measures_multiclass(
             difference_intervals=difference_intervals,
             cyclic_dimensions=cyclic_dimensions,
             patch_sizes=patch_sizes,
-            device=device
+            device=device,
+            polynomial_fit=polynomial_fit
         )
         # Create slices to trim the volume to the area of the curvature which shrinks the most.
         trim_slices_volume = tuple(
@@ -479,7 +487,8 @@ def compute_measures_multiclass(
                 subsample_points=reach_subsample,
                 batch_size=reach_batch_size,
                 return_witnesses=False,
-                device=device
+                device=device,
+                polynomial_fit=polynomial_fit
             )
         )
         # Create slices to trim the reach to the area of the curvature which shrinks the most.

@@ -6,17 +6,68 @@ Array results are detached from autograd. ``difference_intervals`` gives one
 coordinate spacing per axis; ``range_sizes`` gives full parameter-domain lengths.
 Periodic axes retain their length. Nonperiodic axes lose boundary samples as
 shown below. See :doc:`../guide/getting_started` for a complete example.
+Per-function shapes below describe the default finite-difference mode unless
+stated otherwise; polynomial fitting uses the shared margin described next.
+
+Optional polynomial derivatives
+-------------------------------
+
+Pass ``polynomial_fit=PolynomialFit()`` to enable Gaussian-weighted local
+polynomial derivatives of the embedding. The default ``polynomial_fit=None``
+preserves the original finite-difference calculations. For example::
+
+   from microscope.computations_grid.polynomial import PolynomialFit
+   from microscope.computations_grid.curvature import scalar_curvature
+
+   fit = PolynomialFit(degree=6, sigma=1.5, batch_size=64)
+   curvature = scalar_curvature(
+       points, intervals, cyclic, patches, device="cuda:0",
+       polynomial_fit=fit,
+   )
+
+The same option is accepted by ``riemannian_metric``, the patched Jacobian,
+volume, scalar-curvature and standard ``reach.reach_per_point`` APIs, their tensor counterparts where
+available, and ``compute_measures_multiclass``. The multiclass function forwards
+one configuration to all measures, including volume normalization and reach
+tangents. ``curvature_extrinsic.scalar_curvature`` and its tensor counterpart
+also accept it. Curvature uses fitted first/second embedding derivatives and
+the existing reduced-QR/Gauss contraction; it does not repeatedly fit the metric
+or Christoffels.
+
+Each fit uses a fixed seven-sample window per axis (``7**d`` candidate samples).
+``degree`` is the total degree, from two through six; ``sigma`` is the Gaussian
+bandwidth in grid samples. The sample weight is
+``exp(-sum(offset**2)/(2*sigma**2))``. These defaults describe the tested
+estimator, not universally optimal settings. Neighborhood/degree costs grow
+with intrinsic dimension.
+
+In polynomial mode **every measure uses a three-sample margin** on nonperiodic
+axes: outputs have length ``s - 6`` there, including raw volume and reach.
+Periodic axes wrap and retain their length. All patch sizes must exceed six.
+Reach candidates and witness indices refer to this smaller cropped domain;
+subsampling follows estimation of tangents on the full input grid. Supply a
+genuine three-sample embedding halo to evaluate an entire desired nonperiodic
+core. No extrapolation or reflection is introduced.
+
+Weights are computed once per dimension/degree/bandwidth with a float64 CPU
+SVD and cached. Torch applies them in parallel over query points, derivatives
+and ambient channels on the selected device. ``batch_size`` is a maximum;
+query/channel chunks limit each gathered neighborhood to 256 MiB, in addition
+to input tiles, outputs and any autograd storage. NumPy wrappers transfer tiles
+to the device; tensor APIs retain dtype, device and autograd. First derivatives
+alone are used for metric/volume/reach. Centering neighborhood values reduces
+roundoff from large embedding translations.
 
 Derivatives and volume
 ----------------------
 
-.. py:function:: partial_derivatives_across_all_dims_batched(features_on_grid, difference_intervals, patch_sizes, cyclic_dimensions, device=None)
+.. py:function:: partial_derivatives_across_all_dims_batched(features_on_grid, difference_intervals, patch_sizes, cyclic_dimensions, device=None, polynomial_fit=None)
    :module: microscope.computations_grid.basic
 
    Returns a Jacobian shaped ``(s1_out, ..., sd_out, features, d)``. Each
    nonperiodic axis has ``s_out = s - 2``. Patch sizes must exceed two.
 
-.. py:function:: volume_element(features_on_grid, difference_intervals, cyclic_dimensions, patch_sizes, device=None)
+.. py:function:: volume_element(features_on_grid, difference_intervals, cyclic_dimensions, patch_sizes, device=None, polynomial_fit=None)
    :module: microscope.computations_grid.volume
 
    Returns ``sqrt(det(g))`` shaped ``(s1_out, ..., sd_out)``, with
@@ -30,13 +81,18 @@ Derivatives and volume
 Curvature
 ---------
 
-.. py:function:: scalar_curvature(features_on_grid, difference_intervals, cyclic_dimensions, patch_sizes, normalize=False, device=None)
+.. py:function:: scalar_curvature(features_on_grid, difference_intervals, cyclic_dimensions, patch_sizes, normalize=False, device=None, polynomial_fit=None)
    :module: microscope.computations_grid.curvature
 
    Returns scalar curvature shaped ``(s1_out, ..., sd_out)``, with
    ``s_out = s - 6`` on nonperiodic axes. Patch sizes must exceed six.
    ``normalize=True`` divides by ``d * (d - 1)`` and requires ``d >= 2``;
    on a surface, this gives Gaussian curvature. It does not normalize volume.
+
+   Intermediate diagnostics can also call
+   ``curvature.ricci_curvature_tensor(riemann_first_kind, metric_inv)`` and
+   ``curvature.scalar_curvature_from_ricci(ricci, metric_inv)``. Inputs must use
+   exactly aligned grids; these are the contractions used by scalar curvature.
 
 .. py:function:: compute_total_curvature(element, curvature, range_sizes)
    :module: microscope.computations_grid.curvature
@@ -48,7 +104,7 @@ Curvature
 Reach
 -----
 
-.. py:function:: reach_per_point(features_on_grid, range_sizes, patch_sizes, cyclic_dimensions=None, subsample_points=None, batch_size=10, return_witnesses=False, device=None, candidate_batch_size=1024, min_pair_distance=None)
+.. py:function:: reach_per_point(features_on_grid, range_sizes, patch_sizes, cyclic_dimensions=None, subsample_points=None, batch_size=10, return_witnesses=False, device=None, candidate_batch_size=1024, min_pair_distance=None, polynomial_fit=None)
    :module: microscope.computations_grid.reach
 
    Returns local-reach estimates shaped ``(s1_out, ..., sd_out)``, with
@@ -180,7 +236,7 @@ Reach
 Multiple classes
 ----------------
 
-.. py:function:: compute_measures_multiclass(data, class_names, range_sizes, cyclic_dimensions, patch_sizes, normalize_for_volume, normalize_curvatures=False, reach_subsample=None, reach_batch_size=2, device=None)
+.. py:function:: compute_measures_multiclass(data, class_names, range_sizes, cyclic_dimensions, patch_sizes, normalize_for_volume, normalize_curvatures=False, reach_subsample=None, reach_batch_size=2, device=None, polynomial_fit=None)
    :module: microscope.computations_grid.data_analysis.data_analysis
 
    Accepts ``(classes, s1, ..., sd, features)`` with one unique name per class.

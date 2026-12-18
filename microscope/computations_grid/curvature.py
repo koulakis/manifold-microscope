@@ -7,6 +7,7 @@ from einops import einops
 from microscope._grid_validation import validate_cyclic_axes, validate_integer_list, validate_spacings
 from microscope.computations_grid._curvature_geometry import metric_and_inverse, validate_tensor
 from microscope.computations_grid.basic import crop_dim_borders, partial_derivatives_across_all_dims
+from microscope.computations_grid.polynomial import PolynomialFit
 from microscope.patches import iter_patches_with_halo
 
 
@@ -102,6 +103,41 @@ def riemannian_curvature_tensor(
     return result
 
 
+def ricci_curvature_tensor(
+    riemann_first_kind: torch.Tensor,
+    metric_inv: torch.Tensor,
+    normalize: bool = False
+) -> torch.Tensor:
+    """Contract aligned first-kind Riemann and inverse-metric fields.
+
+    Args:
+        riemann_first_kind: Tensor with trailing (d, d, d, d) indices.
+        metric_inv: Inverse metrics on exactly the same grid, trailing (d, d).
+        normalize: Divide Ricci by d - 1; requires d >= 2.
+    """
+    intrinsic_dim = metric_inv.shape[-1]
+    if normalize and intrinsic_dim < 2:
+        raise ValueError("Normalized Ricci curvature requires intrinsic dimension at least 2.")
+    ricci = einops.einsum(metric_inv, riemann_first_kind, "... a b, ... a i b j -> ... i j")
+    return 1 / (intrinsic_dim - 1) * ricci if normalize else ricci
+
+
+def scalar_curvature_from_ricci(
+    ricci: torch.Tensor,
+    metric_inv: torch.Tensor,
+    normalize: bool = False
+) -> torch.Tensor:
+    """Contract aligned Ricci and inverse-metric fields using the MM convention.
+
+    Args:
+        ricci: Tensor with trailing (d, d) indices; normalize it first when requested.
+        metric_inv: Inverse metrics on exactly the same grid.
+        normalize: Divide the trace by d, complementing Ricci's d - 1 divisor.
+    """
+    scalar = einops.einsum(metric_inv, ricci, "... i j, ... j i -> ...")
+    return 1 / metric_inv.shape[-1] * scalar if normalize else scalar
+
+
 def _scalar_curvature_from_metric(
     metric: torch.Tensor,
     metric_inv: torch.Tensor,
@@ -137,18 +173,8 @@ def _scalar_curvature_from_metric(
 
     n_dims = set(np.arange(intrinsic_dim))
     metric_inv_cropped = crop_dim_borders(metric_inv, n_dims, crop=2)
-    ricci_first_kind = einops.einsum(
-        metric_inv_cropped,
-        riemannian_tensor_first_kind, "... a b, ... a i b j -> ... i j"
-    )
-    if normalize:
-        ricci_first_kind = 1 / (intrinsic_dim - 1) * ricci_first_kind
-
-    scalar = einops.einsum(metric_inv_cropped, ricci_first_kind, "... i j, ... j i -> ...")
-    if normalize:
-        scalar = 1 / intrinsic_dim * scalar
-
-    return scalar
+    ricci_first_kind = ricci_curvature_tensor(riemannian_tensor_first_kind, metric_inv_cropped, normalize)
+    return scalar_curvature_from_ricci(ricci_first_kind, metric_inv_cropped, normalize)
 
 
 def validate_curvature_grid(
@@ -191,7 +217,8 @@ def validate_curvature_grid(
 def scalar_curvature_batch(
     tensor: torch.Tensor,
     difference_intervals: list[float],
-    normalize: bool = False
+    normalize: bool = False,
+    polynomial_fit: PolynomialFit | None = None
 ) -> torch.Tensor:
     """Estimate scalar curvature from a tensor grid using finite differences.
 
@@ -200,6 +227,8 @@ def scalar_curvature_batch(
         difference_intervals: One coordinate spacing per grid axis.
         normalize: Divide scalar curvature by d * (d - 1); requires d >= 2. This does not rescale the manifold to unit
             volume.
+        polynomial_fit: Optional fitted embedding Jacobians/Hessians followed by QR/Gauss curvature. None preserves
+            intrinsic finite differences.
 
     Returns:
         A tensor of shape (s1 - 6, ..., sd - 6) on the input device. All grid axes lose three samples at each end; pad
@@ -214,6 +243,9 @@ def scalar_curvature_batch(
     factors instead. This cannot remove all sensitivity of metric differentiation in poorly conditioned coordinate
     charts; use float64 and appropriate scales.
     """
+    if polynomial_fit is not None:
+        from microscope.computations_grid.curvature_extrinsic import scalar_curvature_batch as fitted_curvature
+        return fitted_curvature(tensor, difference_intervals, normalize, polynomial_fit)
     validate_tensor(tensor, difference_intervals, border=3)
     intrinsic_dim = len(tensor.shape[:-1])
     if normalize and intrinsic_dim < 2:
@@ -232,7 +264,8 @@ def scalar_curvature(
     cyclic_dimensions: list[int],
     patch_sizes: list[int],
     normalize: bool = False,
-    device: str | torch.device | None = None
+    device: str | torch.device | None = None,
+    polynomial_fit: PolynomialFit | None = None
 ) -> np.ndarray:
     """Estimate scalar curvature of a NumPy grid using metric-first tiles.
 
@@ -244,6 +277,8 @@ def scalar_curvature(
         normalize: Divide scalar curvature by d * (d - 1); requires d >= 2. This does not rescale the manifold to unit
             volume.
         device: Torch device; None selects CUDA when available, otherwise CPU.
+        polynomial_fit: Optional fitted embedding Jacobians/Hessians followed by QR/Gauss curvature. None preserves
+            intrinsic finite differences.
 
     Returns:
         A NumPy array of shape (s1_out, ..., sd_out), where s_i_out = s_i for periodic axes and s_i - 6 otherwise: one
@@ -255,6 +290,17 @@ def scalar_curvature(
     independent of the number of embedding features. Image tiles alone move to the selected device; periodic boundaries
     are wrapped locally without padding the full embedding. The dense tensor API remains differentiable.
     """
+    if polynomial_fit is not None:
+        from microscope.computations_grid.curvature_extrinsic import scalar_curvature as fitted_curvature
+        return fitted_curvature(
+            features_on_grid,
+            difference_intervals,
+            cyclic_dimensions,
+            patch_sizes,
+            normalize,
+            device,
+            polynomial_fit
+        )
     validate_curvature_grid(
         features_on_grid,
         difference_intervals,
