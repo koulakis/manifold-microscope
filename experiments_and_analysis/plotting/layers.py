@@ -245,7 +245,8 @@ def create_layer_plots(
     text_fontsize: float | None = None,
     plot_height_percentage: float | None = None,
     legend_y: float | None = None,
-    bottleneck: str = 'mu'
+    bottleneck: str = 'mu',
+    measures: list[str] | None = None
 ) -> None:
     """Create layer analysis plots for the specified dataset.
 
@@ -265,6 +266,7 @@ def create_layer_plots(
         plot_height_percentage: Figure height as a positive percentage of the default, or None for the default.
         legend_y: Vertical legend position in figure coordinates; None uses the default.
         bottleneck: Representation name at the encoder/decoder boundary.
+        measures: Optional ordered measure names; None preserves the existing panel selection.
 
     Returns:
         None.
@@ -300,6 +302,10 @@ def create_layer_plots(
 
     # Assign colors to measures
     current_measure_names_fns = dict(measure_names_fns)
+    if measures is not None:
+        if not measures or not set(measures).issubset(current_measure_names_fns):
+            raise ValueError('Select a nonempty list of recognized layer measures.')
+        current_measure_names_fns = {name: current_measure_names_fns[name] for name in measures}
     if omit_positive_negative_curvature:
         current_measure_names_fns.pop("Curvature negative", None)
         current_measure_names_fns.pop("Curvature positive", None)

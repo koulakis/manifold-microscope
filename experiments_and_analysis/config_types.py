@@ -67,8 +67,11 @@ class GeometryOptions(TypedDict, total=False):
 
     normalize_for_volume: bool
     normalize_curvatures: bool
-    reach_subsample: int
+    reach_subsample: int | None
     reach_batch_size: int
+    polynomial_fit: dict[str, Any]
+    reach_full_candidates: bool
+    computation_dtype: str
 
 
 class AnalysisOptions(GeometryOptions, total=False):
@@ -77,6 +80,7 @@ class AnalysisOptions(GeometryOptions, total=False):
     name: str
     domain: str
     representations: str | list[str]
+    reach_half_spacing: bool
 
 
 class ExperimentOverrides(TypedDict, total=False):

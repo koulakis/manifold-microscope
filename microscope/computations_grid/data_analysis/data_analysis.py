@@ -382,7 +382,9 @@ def compute_measures_multiclass(
     reach_subsample: int | None = None,
     reach_batch_size: int = 2,
     device: str | torch.device | None = None,
-    polynomial_fit: PolynomialFit | None = None
+    polynomial_fit: PolynomialFit | None = None,
+    reach_half_spacing_points: np.ndarray | None = None,
+    reach_full_candidates: bool = False
 ) -> AnalysisResults:
     """Compute per-class grid measures and aggregates.
 
@@ -400,6 +402,10 @@ def compute_measures_multiclass(
         device: Torch device; None selects CUDA when available, otherwise CPU.
         polynomial_fit: Optional embedding fit shared by volume, QR/Gauss curvature and reach tangents. None keeps
             the original computations. With a fit, all measures use three-point nonperiodic margins.
+        reach_half_spacing_points: Extra unnormalized embedding values, shape (classes, queries, d, 4, features),
+            ordered by half_spacing_coordinates with reach_subsample. Enables refined reach tangents only;
+            volume and curvature retain polynomial_fit. Values receive the same volume scaling as data.
+        reach_full_candidates: Use every cropped original-grid reach candidate, independently of query subsampling.
 
     Returns:
         An AnalysisResults dataclass with measures, measure_aggregates, range_sizes and trim_slices_data. Per-class
@@ -414,6 +420,8 @@ def compute_measures_multiclass(
         ValueError: For invalid class metadata; see _validate_class_names.
     """
     _validate_class_names(data, class_names)
+    if reach_half_spacing_points is not None and len(reach_half_spacing_points) != len(class_names):
+        raise ValueError("Half-spacing reach values need one leading entry per class.")
     dim_shapes = list(data.shape[1:-1])
     n_dims = len(dim_shapes)
 
@@ -437,8 +445,9 @@ def compute_measures_multiclass(
     }
     total_volume = sum(total_volumes.values())
 
+    scale = total_volume**(1 / n_dims) if normalize_for_volume else 1.0
     if normalize_for_volume:
-        normalized_data = data / total_volume**(1 / n_dims)
+        normalized_data = data / scale
     else:
         normalized_data = data
 
@@ -488,7 +497,10 @@ def compute_measures_multiclass(
                 batch_size=reach_batch_size,
                 return_witnesses=False,
                 device=device,
-                polynomial_fit=polynomial_fit
+                polynomial_fit=polynomial_fit,
+                half_spacing_points=(reach_half_spacing_points[i] / scale
+                                     if reach_half_spacing_points is not None else None),
+                full_candidates=reach_full_candidates
             )
         )
         # Create slices to trim the reach to the area of the curvature which shrinks the most.

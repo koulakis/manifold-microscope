@@ -104,7 +104,7 @@ Curvature
 Reach
 -----
 
-.. py:function:: reach_per_point(features_on_grid, range_sizes, patch_sizes, cyclic_dimensions=None, subsample_points=None, batch_size=10, return_witnesses=False, device=None, candidate_batch_size=1024, min_pair_distance=None, polynomial_fit=None)
+.. py:function:: reach_per_point(features_on_grid, range_sizes, patch_sizes, cyclic_dimensions=None, subsample_points=None, batch_size=10, return_witnesses=False, device=None, candidate_batch_size=1024, min_pair_distance=None, polynomial_fit=None, half_spacing_points=None, full_candidates=False)
    :module: microscope.computations_grid.reach
 
    Returns local-reach estimates shaped ``(s1_out, ..., sd_out)``, with
@@ -146,6 +146,33 @@ Reach
    checked for generic parameterizations. Normal fractions at the QR
    projection's roundoff scale (eight times dtype epsilon times intrinsic
    dimension) are treated as zero, preserving infinite flat ratios.
+
+   Optional **half-spacing Richardson tangents** accept ``half_spacing_points``:
+   extra embedding values of shape ``(queries, dimensions, 4, features)`` at
+   ``half_spacing_coordinates(grid_shape, cyclic_dimensions, subsample_points)``.
+   Coordinates are fractional original-grid indices, with offsets
+   ``(-1.5, -0.5, 0.5, 1.5)`` on one axis at a time. Queries follow C order after
+   a three-sample nonperiodic crop and the requested stride. Render these values
+   in the same embedding and scale as the original grid. The other stencil
+   values are read from that grid. FD6 differences at ``h`` and ``h/2`` are
+   combined as ``(64 * J_half - J_coarse) / 63`` on bounded device batches.
+   This replaces tangent estimation only; the pair formula is unchanged.
+   Extra values are never reach candidates. Polynomial tangents, if requested,
+   are superseded for reach. With no extra values the previous behavior remains.
+
+   ``full_candidates=True`` retains every cropped original-grid candidate while
+   subsampling queries only. Witnesses then index this full cropped array.
+   Refined output sizes are ``s - 6`` on nonperiodic axes, as in polynomial mode.
+   A full half-spacing Cartesian grid is neither required nor constructed.
+
+   The experiment pipeline accepts ``reach_half_spacing=True`` in a grid geometry
+   analysis when the supplied ``Dataset.reach_sample_provider`` renders
+   ``(class_index, fractional_indices[n, d]) -> input_values[n, features]``.
+   The dataset must have ``normalize=False`` and the provider must use its input
+   coordinates. The pipeline applies the selected saved-model representation
+   to these values. ``compute_measures_multiclass`` accepts the resulting
+   ``reach_half_spacing_points`` with a leading class axis and applies the same
+   volume-normalization scale as the original embedding.
 
 .. py:function:: reach_per_point(features_on_grid, range_sizes, patch_sizes, cyclic_dimensions=None, subsample_points=None, batch_size=10, return_witnesses=False, device=None, candidate_batch_size=1024, bottleneck_tolerance=0.1, n_directions=32, curvature_iterations=4, min_pair_distance=None, return_components=False)
    :module: microscope.computations_grid.reach_two_step
@@ -236,7 +263,7 @@ Reach
 Multiple classes
 ----------------
 
-.. py:function:: compute_measures_multiclass(data, class_names, range_sizes, cyclic_dimensions, patch_sizes, normalize_for_volume, normalize_curvatures=False, reach_subsample=None, reach_batch_size=2, device=None, polynomial_fit=None)
+.. py:function:: compute_measures_multiclass(data, class_names, range_sizes, cyclic_dimensions, patch_sizes, normalize_for_volume, normalize_curvatures=False, reach_subsample=None, reach_batch_size=2, device=None, polynomial_fit=None, reach_half_spacing_points=None, reach_full_candidates=False)
    :module: microscope.computations_grid.data_analysis.data_analysis
 
    Accepts ``(classes, s1, ..., sd, features)`` with one unique name per class.

@@ -8,6 +8,9 @@ from microscope._grid_validation import validate_cyclic_axes, validate_integer_l
 from microscope.computations_grid._curvature_geometry import tangent_geometry
 from microscope.computations_grid.basic import crop_dim_borders, partial_derivatives_across_all_dims_batched
 from microscope.computations_grid.polynomial import PolynomialFit
+from microscope.computations_grid.reach_refinement import (
+    half_spacing_queries, refined_tangents, validate_half_spacing_points,
+)
 from microscope.cyclic_dimensions import get_difference_intervals
 
 
@@ -177,7 +180,9 @@ def reach_per_point(
     device: str | torch.device | None = None,
     candidate_batch_size: int = 1024,
     min_pair_distance: float | None = None,
-    polynomial_fit: PolynomialFit | None = None
+    polynomial_fit: PolynomialFit | None = None,
+    half_spacing_points: np.ndarray | None = None,
+    full_candidates: bool = False
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Estimate local reach from sampled pairs and finite-difference tangents.
 
@@ -202,15 +207,22 @@ def reach_per_point(
         polynomial_fit: Optional polynomial tangents; None preserves finite differences. Polynomial mode removes
             three samples per nonperiodic axis, requires patch sizes greater than six and changes the sampled
             query/candidate domain accordingly. Subsampling still follows tangent estimation on the full grid.
+        half_spacing_points: Optional extra embedding values, shape (queries, dimensions, 4, features), ordered by
+            half_spacing_coordinates with the same query stride. Enables FD6 Richardson tangents instead of the
+            default/polynomial tangents and crops three nonperiodic boundary samples. Supply values in the same
+            embedding coordinates and scale as features_on_grid; no refined Cartesian grid is required.
+        full_candidates: Search every cropped original-grid candidate even when queries are subsampled. Default
+            False preserves query/candidate subsampling together. Extra half-spacing values are never candidates.
 
     Returns:
         A NumPy array of local estimates of shape (s1_out, ..., sk_out), where s_i_out = s_i for periodic axes and s_i -
-        2 otherwise (s_i - 6 with polynomial_fit). Subsampled estimates are repeated and truncated back to this shape.
+        2 otherwise (s_i - 6 with polynomial_fit or half_spacing_points). Subsampled estimates are repeated and
+        truncated back to this shape.
 
         If return_witnesses is true, return (estimates, witnesses). The integer witnesses array has shape (N,), with N =
-        prod(ceil(s_i_out / stride)) and stride = subsample_points or 1. Each entry is a flat index into the cropped,
-        subsampled point array. Witnesses are not repeated or reshaped. Infinite estimates keep a distinct eligible
-        witness.
+        prod(ceil(s_i_out / stride)) and stride = subsample_points or 1. Each entry is a flat index into the cropped
+        candidate array (subsampled unless full_candidates=True). Witnesses are not repeated or reshaped. Infinite
+        estimates keep a distinct eligible witness.
 
     Raises:
         ValueError: For invalid arguments/nonfinite inputs, no distinct eligible candidate, or unresolved
@@ -254,7 +266,11 @@ def reach_per_point(
     if any(stride < 0 for stride in features_on_grid.strides):
         features_on_grid = np.ascontiguousarray(features_on_grid)
     dim_idxs = set(range(n_dims))
-    border = 3 if polynomial_fit is not None else 1
+    border = 3 if polynomial_fit is not None or half_spacing_points is not None else 1
+    refined_queries = None
+    if half_spacing_points is not None:
+        refined_queries = half_spacing_queries(list(dims_shape), cyclic_dimensions, subsample_points)
+        validate_half_spacing_points(features_on_grid, half_spacing_points, refined_queries)
     if polynomial_fit is not None and any(n <= 6 for axis, n in enumerate(dims_shape)
                                           if axis not in cyclic_dimensions):
         raise ValueError("Polynomial reach requires at least seven samples per nonperiodic axis.")
@@ -264,42 +280,55 @@ def reach_per_point(
         features_on_grid_pt, dim_idxs.difference(cyclic_dimensions), crop=border
     )
     cropped_grid_shape = features_on_grid_cropped.shape[:-1]
+    candidate_points_flat = (features_on_grid_cropped.reshape(-1, features_on_grid.shape[-1])
+                             if full_candidates else None)
 
     if subsample_points is not None:
         features_on_grid_cropped = _subsample_dims(features_on_grid_cropped, subsample_points, dim_idxs)
 
     features_on_grid_cropped_flat = features_on_grid_cropped.reshape(-1, features_on_grid_cropped.shape[-1])
     count = len(features_on_grid_cropped_flat)
-    if count < 2:
+    if candidate_points_flat is None:
+        candidate_points_flat = features_on_grid_cropped_flat
+    candidate_count = len(candidate_points_flat)
+    if candidate_count < 2:
         raise ValueError("Reach needs at least two distinct sampled candidate coordinates.")
     sampled_shape = features_on_grid_cropped.shape[:-1]
-    sampled_points = features_on_grid_cropped_flat.numpy()
+    sampled_points = candidate_points_flat.numpy()
     max_coordinates = np.maximum(np.abs(sampled_points.min(axis=0)),
                                  np.abs(sampled_points.max(axis=0)))
     coordinate_scale = np.hypot.reduce(max_coordinates.astype(np.float64))
     if not np.isfinite(coordinate_scale):
         raise FloatingPointError("Coordinate norm overflow; rescale the embedding.")
     automatic_cutoff = 8*np.finfo(features_on_grid.dtype).eps*coordinate_scale
-    tangent_vectors = torch.from_numpy(partial_derivatives_across_all_dims_batched(
-        features_on_grid,
-        cyclic_dimensions=cyclic_dimensions,
-        difference_intervals=difference_intervals,
-        patch_sizes=patch_sizes,
-        device=device,
-        polynomial_fit=polynomial_fit
-    ))
+    tangent_vectors_flat = None
+    if half_spacing_points is None:
+        tangent_vectors = torch.from_numpy(partial_derivatives_across_all_dims_batched(
+            features_on_grid,
+            cyclic_dimensions=cyclic_dimensions,
+            difference_intervals=difference_intervals,
+            patch_sizes=patch_sizes,
+            device=device,
+            polynomial_fit=polynomial_fit
+        ))
+        if subsample_points is not None:
+            tangent_vectors = _subsample_dims(tangent_vectors, subsample_points, dim_idxs)
+        tangent_vectors_flat = tangent_vectors.reshape(-1, *tangent_vectors.shape[-2:])
 
-    if subsample_points is not None:
-        tangent_vectors = _subsample_dims(tangent_vectors, subsample_points, dim_idxs)
-
-    tangent_vectors_flat = tangent_vectors.reshape(-1, *tangent_vectors.shape[-2:])
-
-    reach_estimates = np.empty(count, dtype=features_on_grid.dtype)
+    extra_dtype = half_spacing_points.dtype if half_spacing_points is not None else features_on_grid.dtype
+    result_dtype = np.result_type(features_on_grid.dtype, extra_dtype)
+    reach_estimates = np.empty(count, dtype=result_dtype)
     estimate_witnesses = np.empty(count, dtype=np.int64)
     for s in tqdm(range(0, count, batch_size), desc=f'Reach ({device})', unit='batch'):
         e = min(s + batch_size, count)
-        x = features_on_grid_cropped_flat[s:e].to(device)
-        T_x = tangent_vectors_flat[s:e].to(device)
+        if half_spacing_points is not None:
+            assert refined_queries is not None
+            T_x = refined_tangents(features_on_grid, refined_queries[s:e], half_spacing_points[s:e],
+                                   difference_intervals, cyclic_dimensions, device)
+        else:
+            assert tangent_vectors_flat is not None
+            T_x = tangent_vectors_flat[s:e].to(device)
+        x = features_on_grid_cropped_flat[s:e].to(device=device, dtype=T_x.dtype)
         grid_indices = np.column_stack(np.unravel_index(np.arange(s, e), sampled_shape))
         grid_indices *= subsample_points or 1
         grid_indices += [0 if a in cyclic_dimensions else border for a in range(n_dims)]
@@ -319,8 +348,8 @@ def reach_per_point(
             )
             geometry_ok = torch.ones((), dtype=torch.bool, device=device)
             near_separation = torch.full_like(best, torch.inf)
-            for c in range(0, count, candidate_batch_size):
-                points = features_on_grid_cropped_flat[c:c+candidate_batch_size].to(device)
+            for c in range(0, candidate_count, candidate_batch_size):
+                points = candidate_points_flat[c:c+candidate_batch_size].to(device=device, dtype=T_x.dtype)
                 distance, fraction = _pair_geometry(frame, points, x)
                 geometry_ok &= torch.isfinite(distance).all() & torch.isfinite(fraction).all()
                 if min_pair_distance is None:

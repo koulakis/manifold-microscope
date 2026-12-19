@@ -141,7 +141,8 @@ def render(
                     output_dir=directory,
                     aggregate=panel.get('aggregate', False),
                     legend_title=panel.get('legend_title'),
-                    bottleneck=panel.get('bottleneck', 'mu')
+                    bottleneck=panel.get('bottleneck', 'mu'),
+                    measures=panel.get('measures')
                 )
                 rows.append(directory / f'layers_{label}.png')
             images = []

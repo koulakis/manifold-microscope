@@ -1,6 +1,6 @@
 """Dataset metadata, index splits and historical per-domain normalization."""
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -26,6 +26,8 @@ class Dataset:
     split_slices: tuple = ()
     difference_intervals: list | None = None
     provided_train_count: int | None = None
+    # Optional renderer: (class index, fractional grid indices [n, d]) -> input embeddings [n, f].
+    reach_sample_provider: Callable[[int, np.ndarray], np.ndarray] | None = None
 
     @property
     def flat(self) -> np.ndarray:

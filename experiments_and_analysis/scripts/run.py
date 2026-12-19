@@ -355,6 +355,44 @@ def predictions(
             raise ValueError('Inference requires a model.')
 
 
+def reach_extra_features(
+    config: dict,
+    dataset: Dataset,
+    model: BetaVAE_H | ANNMMLSProjector | ModelAdapter | None,
+    representation: str,
+    subsample_points: int | None
+) -> np.ndarray:
+    """Render only refined reach neighborhoods and apply the same representation as the original grid.
+
+    Args:
+        config: Resolved experiment/inference options.
+        dataset: Grid with an optional input-coordinate sample provider.
+        model: Selected model used for the main grid's inference.
+        representation: Same representation as the geometry grid.
+        subsample_points: Reach query stride after the three-point boundary crop.
+
+    Returns:
+        Extra embedding values of shape (classes, queries, dimensions, 4, features).
+    """
+    from microscope.computations_grid.reach_refinement import half_spacing_coordinates
+
+    if dataset.reach_sample_provider is None:
+        raise ValueError('Half-spacing reach requires dataset.reach_sample_provider for extra input values.')
+    if config['dataset'].get('normalize', True):
+        raise ValueError('Half-spacing providers require dataset.normalize=False and matching input coordinates.')
+    coordinates = half_spacing_coordinates(list(dataset.grid_shape[1:]), dataset.cyclic_dimensions, subsample_points)
+    locations = coordinates.reshape(-1, coordinates.shape[-1])
+    outputs = []
+    for index in range(len(dataset.class_names)):
+        values = dataset.reach_sample_provider(index, locations)
+        if len(values) != len(locations) or values.dtype.kind != 'f' or not np.isfinite(values).all():
+            raise ValueError('Reach sample provider must return finite floating values in the requested order.')
+        if representation != 'input':
+            values = np.concatenate([batch for _, batch in predictions(config, model, values, representation)])
+        outputs.append(values.reshape(*coordinates.shape[:-1], -1))
+    return np.stack(outputs)
+
+
 def analyze(
     config: dict,
     dataset: Dataset,
@@ -505,16 +543,20 @@ def analyze(
                     case 'geometry':
                         assert values is not None
                         # resolve() validates that only geometry keyword arguments remain here.
-                        options = cast(GeometryOptions, {
+                        options: dict[str, Any] = {
                             k: v for k, v in analysis.items()
                             if k not in ('name', 'domain', 'representations')
-                        })
+                        }
+                        extra = (reach_extra_features(config, dataset, model, representation,
+                                                     options.get('reach_subsample', 2))
+                                 if options.pop('reach_half_spacing', False) else None)
                         measures = compute(
                             values,
                             dataset,
                             device=config['device'],
                             fallback_to_float64_on_nan_measures=fallback_to_float64_on_nan_measures,
-                            **options
+                            reach_half_spacing_points=extra,
+                            **cast(GeometryOptions, options)
                         )
                         with (directory / 'measures.pkl').open('wb') as stream:
                             pickle.dump(measures, cast(BinaryIO, stream), -1)

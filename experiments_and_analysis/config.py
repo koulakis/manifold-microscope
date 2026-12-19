@@ -120,8 +120,9 @@ def _validate_analysis_options(
     """Fill analysis defaults and check domains, representations and geometry requirements.
 
     Analyses are errors or geometry, with name/domain/representations options. Geometry also allows
-    normalize_for_volume, normalize_curvatures, reach_subsample and reach_batch_size, and requires a full structured
-    grid rather than provided point samples. Errors require the output representation. Domains are train, test or grid;
+    normalization, reach sampling/batching, polynomial_fit, reach_half_spacing, reach_full_candidates and
+    computation_dtype, and requires a full structured grid rather than provided point samples. Errors require the
+    output representation. Domains are train, test or grid;
     full splits have no test domain, and non-input representations require enabled model inference.
 
     Args:
@@ -136,7 +137,8 @@ def _validate_analysis_options(
         raise ValueError(f"Unknown analysis: {analysis['name']}")
     allowed = {'name', 'domain', 'representations'}
     if analysis['name'] == 'geometry':
-        allowed.update(['normalize_for_volume', 'normalize_curvatures', 'reach_subsample', 'reach_batch_size'])
+        allowed.update(['normalize_for_volume', 'normalize_curvatures', 'reach_subsample', 'reach_batch_size',
+                        'polynomial_fit', 'reach_half_spacing', 'reach_full_candidates', 'computation_dtype'])
     if set(analysis) - allowed:
         raise ValueError(f'Unknown analysis options: {sorted(set(analysis) - allowed)}')
     analysis.setdefault('domain', 'grid' if analysis['name'] == 'geometry'

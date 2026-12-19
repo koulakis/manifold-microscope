@@ -2,6 +2,7 @@
 import numpy as np
 
 from microscope.computations_grid.data_analysis.data_analysis import AnalysisResults, compute_measures_multiclass
+from microscope.computations_grid.polynomial import PolynomialFit
 
 from ..data.preparation import Dataset
 
@@ -45,10 +46,14 @@ def compute(
     dataset: Dataset,
     normalize_for_volume: bool = True,
     normalize_curvatures: bool = False,
-    reach_subsample: int = 2,
+    reach_subsample: int | None = 2,
     reach_batch_size: int = 2,
     device: str = 'cpu',
-    fallback_to_float64_on_nan_measures: bool = False
+    fallback_to_float64_on_nan_measures: bool = False,
+    polynomial_fit: dict | None = None,
+    reach_half_spacing_points: np.ndarray | None = None,
+    reach_full_candidates: bool = False,
+    computation_dtype: str | None = None
 ) -> AnalysisResults:
     """Compute geometry on the dataset's full structured grid.
 
@@ -61,11 +66,22 @@ def compute(
         reach_batch_size: Number of reach query points per batch.
         device: Device used for tensor computations.
         fallback_to_float64_on_nan_measures: Retry nonfinite float32 geometry once in float64, before normalization.
+        polynomial_fit: Optional PolynomialFit constructor options; None preserves original derivatives.
+        reach_half_spacing_points: Optional extra embedding values of shape (classes, queries, d, 4, features).
+        reach_full_candidates: Keep every original cropped candidate when subsampling reach queries.
+        computation_dtype: Optional float32/float64 arithmetic override; None retains input precision.
 
     Returns:
         AnalysisResults containing per-class measure grids, scalar aggregates and cropping metadata.
     """
     features = features.reshape(*dataset.grid_shape, -1)
+    if computation_dtype is not None:
+        if computation_dtype not in ('float32', 'float64'):
+            raise ValueError('Geometry computation_dtype must be float32 or float64.')
+        features = features.astype(computation_dtype, copy=False)
+        if reach_half_spacing_points is not None:
+            reach_half_spacing_points = reach_half_spacing_points.astype(computation_dtype, copy=False)
+    fit = PolynomialFit(**polynomial_fit) if polynomial_fit is not None else None
     print(f'[geometry] computing volume, curvature and reach on {device}')
 
     def evaluate(values: np.ndarray) -> AnalysisResults:
@@ -84,7 +100,11 @@ def compute(
             normalize_curvatures=normalize_curvatures,
             reach_subsample=reach_subsample,
             reach_batch_size=reach_batch_size,
-            device=device
+            device=device,
+            polynomial_fit=fit,
+            reach_half_spacing_points=(reach_half_spacing_points.astype(values.dtype, copy=False)
+                                       if reach_half_spacing_points is not None else None),
+            reach_full_candidates=reach_full_candidates
         )
 
     try:
