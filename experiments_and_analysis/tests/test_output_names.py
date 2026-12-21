@@ -29,6 +29,20 @@ def test_fit_and_split_names_show_the_experiment_without_changing_ids(tmp_path):
     assert directories['configuration'].name.endswith(f'__errors__{experiment_id}')
 
 
+def test_unnormalized_geometry_labels_keep_shared_fit_and_split(tmp_path):
+    config = resolve(dict(model=dict(name='mmls'), analyses=['geometry']))
+    raw = deepcopy(config)
+    raw['analyses'][0]['normalize_for_volume'] = False
+    normal_paths = paths.experiment_paths(tmp_path, config, {})
+    raw_paths = paths.experiment_paths(tmp_path, raw, {})
+    assert normal_paths['split'] == raw_paths['split']
+    assert normal_paths['model'] == raw_paths['model']
+    assert '__geometry__' in normal_paths['configuration'].name
+    assert '__geometry_volume_unnormalized__' in raw_paths['configuration'].name
+    assert paths.analysis_label(dict(name='geometry')) == 'geometry'
+    assert paths.analysis_label(dict(name='errors')) == 'errors'
+
+
 def test_toy_counts_vae_budgets_and_representations_are_visible(tmp_path):
     toy = resolve(dict(dataset=dict(name='Sphere', dimension=2, sample_size=250),
                        model=dict(name='mmls'), split=dict(method='provided')))

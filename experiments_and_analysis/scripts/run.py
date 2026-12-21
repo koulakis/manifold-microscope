@@ -41,7 +41,7 @@ from ..outputs import (
     stage_ids,
     write_json,
 )
-from ..paths import dataset_label, experiment_paths, representation_label
+from ..paths import analysis_label, dataset_label, experiment_paths, representation_label
 from ..quick import apply_quick_run
 
 if TYPE_CHECKING:
@@ -458,7 +458,7 @@ def analyze(
             analysis_config = dict(inference=inference_id, analysis={k: v for k, v in analysis.items()
                                                                    if k != 'representations'})
             analysis_id = identity(analysis_config)
-            directory = stage_directory(root / 'analysis-outputs', analysis_id, f"{label}__{analysis['name']}")
+            directory = stage_directory(root / 'analysis-outputs', analysis_id, f"{label}__{analysis_label(analysis)}")
             record = dict(
                 id=analysis_id,
                 name=analysis['name'],

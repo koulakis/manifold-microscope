@@ -141,6 +141,18 @@ def representation_label(
     return '__'.join(parts)
 
 
+def analysis_label(analysis: dict) -> str:
+    """Label geometry without volume normalization explicitly.
+
+    Args:
+        analysis: Analysis options; other analyses and normalized geometry retain their existing names.
+    """
+    name = analysis['name']
+    if name == 'geometry' and analysis.get('normalize_for_volume') is False:
+        return 'geometry_volume_unnormalized'
+    return name
+
+
 def experiment_paths(
     root: str | Path | BundlePath,
     config: dict,
@@ -160,7 +172,7 @@ def experiment_paths(
     split_id, model_id = stage_ids(config, source)
     experiment_id = experiment_identity(config, source)
     label = model_label(config) if config['model']['name'] else f"{split_label(config)}__input"
-    analyses = '-'.join(sorted({a['name'] for a in config['analyses']}))
+    analyses = '-'.join(sorted({analysis_label(a) for a in config['analyses']}))
     return dict(
         configuration=stage_directory(root / 'experiment-configurations', experiment_id,
                                       f'{label}__{analyses}' if analyses else label),
