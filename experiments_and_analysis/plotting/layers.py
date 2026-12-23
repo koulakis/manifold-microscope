@@ -12,8 +12,11 @@ from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter
 
+from microscope.computations_grid.curvature import compute_total_curvature
 from microscope.computations_grid.data_analysis.data_analysis import (
     AnalysisResults,
+    MeasureAggregates,
+    clip_measure_multiclass,
     clip_results_multiclass,
 )
 
@@ -230,6 +233,63 @@ measure_names_fns = {
     }
 
 
+def _validate_curvature_masks(
+    result: AnalysisResults,
+    masks: dict[str, np.ndarray]
+) -> None:
+    """Require one Boolean exclusion mask per class, in native or flattened grid shape."""
+    curvatures = result.measures.normalized_curvatures
+    if masks.keys() != curvatures.keys():
+        raise ValueError('Curvature masks must cover every class in the layer.')
+    for name, mask in masks.items():
+        if mask.dtype != np.bool_ or mask.shape not in (curvatures[name].shape, (curvatures[name].size,)):
+            raise ValueError(f'Curvature mask for {name} must be Boolean and match the measure grid.')
+
+
+def _layer_aggregates(
+    result: AnalysisResults,
+    curvature_masks: dict[str, np.ndarray] | None = None
+) -> tuple[MeasureAggregates, dict]:
+    """Keep historical clipping, excluding masked curvatures before clipping and averaging.
+
+    Args:
+        result: Saved pointwise fields and unchanged parameter ranges.
+        curvature_masks: Per-class Boolean grids; True excludes a curvature from every curvature aggregate.
+    """
+    if curvature_masks is not None:
+        _validate_curvature_masks(result, curvature_masks)
+    clipped = clip_results_multiclass(result)
+    aggregates = clipped.measure_aggregates
+    report = {}
+    if curvature_masks is None:
+        return aggregates, report
+    for name, mask in curvature_masks.items():
+        keep = ~mask.reshape(-1)
+        scalar = result.measures.normalized_curvatures[name].ravel()[keep]
+        weights = clipped.measures.normalized_volume_elements[name].ravel()[keep]
+        if scalar.size:
+            scalar = clip_measure_multiclass({name: scalar}, quantile_margin=0.01)[name]
+        values = []
+        for selected, target in (
+            (np.ones(scalar.size, dtype=bool), aggregates.normalized_total_curvatures),
+            (scalar >= 0, aggregates.normalized_total_curvatures_positive),
+            (scalar < 0, aggregates.normalized_total_curvatures_negative),
+        ):
+            value = (float(compute_total_curvature(scalar[selected], weights[selected], result.range_sizes))
+                     if selected.any() else float('nan'))
+            target[name] = value
+            values.append(value if np.isfinite(value) else None)
+        report[name] = dict(
+            total_points=int(mask.size),
+            excluded_points=int(mask.sum()),
+            retained_points=int(keep.sum()),
+            curvature=values[0],
+            curvature_positive=values[1],
+            curvature_negative=values[2],
+        )
+    return aggregates, report
+
+
 def create_layer_plots(
     layer_results: dict[str, AnalysisResults],
     dataset_type: str = 'dsprites',
@@ -246,8 +306,9 @@ def create_layer_plots(
     plot_height_percentage: float | None = None,
     legend_y: float | None = None,
     bottleneck: str = 'mu',
-    measures: list[str] | None = None
-) -> None:
+    measures: list[str] | None = None,
+    curvature_masks: dict[str, dict[str, np.ndarray]] | None = None
+) -> dict | None:
     """Create layer analysis plots for the specified dataset.
 
     Args:
@@ -267,17 +328,23 @@ def create_layer_plots(
         legend_y: Vertical legend position in figure coordinates; None uses the default.
         bottleneck: Representation name at the encoder/decoder boundary.
         measures: Optional ordered measure names; None preserves the existing panel selection.
+        curvature_masks: Optional layer/class Boolean exclusion grids, applied only to curvature aggregates.
 
     Returns:
-        None.
+        Per-layer/class exclusion counts and curvature aggregates when masks are provided; otherwise None.
     """
     print(f"Processing {dataset_type} dataset (aggregate={aggregate})...")
 
     effective_title_fontsize = title_fontsize if title_fontsize is not None else fontsize
     effective_text_fontsize = text_fontsize if text_fontsize is not None else fontsize
 
-    aggregates = [clip_results_multiclass(measures).measure_aggregates
-                  for measures in layer_results.values()]
+    if curvature_masks is not None and curvature_masks.keys() != layer_results.keys():
+        raise ValueError('Curvature masks must cover every selected layer.')
+    aggregates, curvature_report = [], {}
+    for layer, result in layer_results.items():
+        values, report = _layer_aggregates(result, None if curvature_masks is None else curvature_masks[layer])
+        aggregates.append(values)
+        curvature_report[layer] = report
     layer_names = list(layer_results)
     if not aggregates:
         print(f"No data found for {dataset_type} dataset")
@@ -578,5 +645,6 @@ def create_layer_plots(
     print(f"Saved PDF: {pdf_path}")
 
     plt.close()
+    return curvature_report if curvature_masks is not None else None
 
 

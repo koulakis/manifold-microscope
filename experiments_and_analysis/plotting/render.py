@@ -1,5 +1,6 @@
 """IO wrappers for plot-ready results and the retained paper styles."""
 import pickle
+from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
@@ -101,10 +102,20 @@ def render(
     from .layers import create_layer_plots
     root = Path(output_dir)
     config = dict(request=request, results=sorted({r['id'] for r in records}))
+    mask_files = {path for panel in request.get('panels', [])
+                  for path in panel.get('curvature_mask_files', {}).values()}
+    if mask_files:
+        config['curvature_mask_sha256'] = {path: sha256(Path(path).read_bytes()).hexdigest()
+                                           for path in sorted(mask_files)}
+        config['plotting_source_sha256'] = {
+            name: sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+            for name in ('render.py', 'layers.py')
+        }
     plot_id = identity(config)
     directory = cast(Path, stage_directory(root / 'plots', plot_id, request['filename']))
     if not begin(directory, config):
         return directory
+    files = [f"{request['filename']}.{extension}" for extension in ('png', 'pdf')]
     match request['name']:
         case 'bounds':
             curves, summaries = bound_data(records, request['panels'])
@@ -132,18 +143,32 @@ def render(
                     directory / f"{request['filename']}.{extension}")
         case 'layers':
             rows = []
+            curvature_reports = {}
             for panel in request['panels']:
                 measures = layer_data(records, panel['where'])
                 label = panel['label']
-                create_layer_plots(
+                mask_options = {}
+                if 'curvature_mask_files' in panel:
+                    paths = panel['curvature_mask_files']
+                    if paths.keys() != measures.keys():
+                        raise ValueError('Curvature mask files must cover every selected layer.')
+                    masks = {}
+                    for layer, result in measures.items():
+                        with np.load(paths[layer], allow_pickle=False) as arrays:
+                            masks[layer] = {name: arrays[name] for name in result.measures.normalized_curvatures}
+                    mask_options['curvature_masks'] = masks
+                report = create_layer_plots(
                     measures,
                     dataset_type=label,
                     output_dir=directory,
                     aggregate=panel.get('aggregate', False),
                     legend_title=panel.get('legend_title'),
                     bottleneck=panel.get('bottleneck', 'mu'),
-                    measures=panel.get('measures')
+                    measures=panel.get('measures'),
+                    **mask_options
                 )
+                if report is not None:
+                    curvature_reports[label] = report
                 rows.append(directory / f'layers_{label}.png')
             images = []
             for path in rows:
@@ -159,7 +184,16 @@ def render(
                 offset += image.height
             figure.save(directory / f"{request['filename']}.png", dpi=(300, 300))
             figure.save(directory / f"{request['filename']}.pdf", resolution=300)
+            if curvature_reports:
+                write_json(directory / 'curvature_filtering.json', dict(
+                    panels=curvature_reports,
+                    quantile_margin=0.01,
+                    policy='Exclude masked curvatures before clipping and averaging; retain original volume weights, '
+                           'volume normalization and full parameter-volume factor. '
+                           'Sign means use retained sign subsets.',
+                ))
+                files.append('curvature_filtering.json')
         case _:
             raise ValueError(f"Unknown plot: {request['name']}")
-    finish(directory, [f"{request['filename']}.{extension}" for extension in ('png', 'pdf')])
+    finish(directory, files)
     return directory

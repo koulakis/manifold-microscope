@@ -182,7 +182,8 @@ def reach_per_point(
     min_pair_distance: float | None = None,
     polynomial_fit: PolynomialFit | None = None,
     half_spacing_points: np.ndarray | None = None,
-    full_candidates: bool = False
+    full_candidates: bool = False,
+    query_tangents: np.ndarray | None = None
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Estimate local reach from sampled pairs and finite-difference tangents.
 
@@ -213,11 +214,15 @@ def reach_per_point(
             embedding coordinates and scale as features_on_grid; no refined Cartesian grid is required.
         full_candidates: Search every cropped original-grid candidate even when queries are subsampled. Default
             False preserves query/candidate subsampling together. Extra half-spacing values are never candidates.
+        query_tangents: Optional supplied Jacobians, shape (queries, features, dimensions), in the same dtype and
+            embedding coordinates as features_on_grid. The input grid is already cropped: this mode removes no
+            boundary samples. Queries follow the same grid stride and C ordering as subsample_points. Mutually
+            exclusive with polynomial_fit and half_spacing_points.
 
     Returns:
         A NumPy array of local estimates of shape (s1_out, ..., sk_out), where s_i_out = s_i for periodic axes and s_i -
-        2 otherwise (s_i - 6 with polynomial_fit or half_spacing_points). Subsampled estimates are repeated and
-        truncated back to this shape.
+        2 otherwise (s_i - 6 with polynomial_fit or half_spacing_points; s_i with query_tangents). Estimates are
+        repeated and truncated back to this shape.
 
         If return_witnesses is true, return (estimates, witnesses). The integer witnesses array has shape (N,), with N =
         prod(ceil(s_i_out / stride)) and stride = subsample_points or 1. Each entry is a flat index into the cropped
@@ -266,7 +271,11 @@ def reach_per_point(
     if any(stride < 0 for stride in features_on_grid.strides):
         features_on_grid = np.ascontiguousarray(features_on_grid)
     dim_idxs = set(range(n_dims))
-    border = 3 if polynomial_fit is not None or half_spacing_points is not None else 1
+    border = 0 if query_tangents is not None else (
+        3 if polynomial_fit is not None or half_spacing_points is not None else 1
+    )
+    if query_tangents is not None and (polynomial_fit is not None or half_spacing_points is not None):
+        raise ValueError("Supplied query tangents cannot be combined with tangent estimation options.")
     refined_queries = None
     if half_spacing_points is not None:
         refined_queries = half_spacing_queries(list(dims_shape), cyclic_dimensions, subsample_points)
@@ -276,9 +285,9 @@ def reach_per_point(
         raise ValueError("Polynomial reach requires at least seven samples per nonperiodic axis.")
 
     features_on_grid_pt = torch.from_numpy(features_on_grid)
-    features_on_grid_cropped = crop_dim_borders(
+    features_on_grid_cropped = (crop_dim_borders(
         features_on_grid_pt, dim_idxs.difference(cyclic_dimensions), crop=border
-    )
+    ) if border else features_on_grid_pt)
     cropped_grid_shape = features_on_grid_cropped.shape[:-1]
     candidate_points_flat = (features_on_grid_cropped.reshape(-1, features_on_grid.shape[-1])
                              if full_candidates else None)
@@ -302,7 +311,14 @@ def reach_per_point(
         raise FloatingPointError("Coordinate norm overflow; rescale the embedding.")
     automatic_cutoff = 8*np.finfo(features_on_grid.dtype).eps*coordinate_scale
     tangent_vectors_flat = None
-    if half_spacing_points is None:
+    if query_tangents is not None:
+        expected = (count, features_on_grid.shape[-1], n_dims)
+        if query_tangents.shape != expected or query_tangents.dtype != features_on_grid.dtype:
+            raise ValueError(f"Query tangents must have shape {expected} and dtype {features_on_grid.dtype}.")
+        if not np.isfinite(query_tangents).all():
+            raise ValueError("Query tangents must contain only finite values.")
+        tangent_vectors_flat = torch.from_numpy(np.ascontiguousarray(query_tangents))
+    elif half_spacing_points is None:
         tangent_vectors = torch.from_numpy(partial_derivatives_across_all_dims_batched(
             features_on_grid,
             cyclic_dimensions=cyclic_dimensions,
